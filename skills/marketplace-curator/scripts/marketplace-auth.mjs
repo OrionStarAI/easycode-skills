@@ -8,10 +8,10 @@
  *   request-publish                         apply for publisher permission
  *   submissions [--status <s>]              list submissions (own, or all for admins)
  *   submit <zip> [--notes <text>]           upload a skill package for review
- *   publishers [--status <s>]               (admin) list publisher permissions
- *   approve-publisher <openId>              (admin) grant publish permission
- *   revoke-publisher <openId>               (admin) revoke publish permission
- *   review <id> approve|reject [--note t]   (admin) review; approve auto-publishes
+ *   publishers [--status <s>]               (admin, console session) list publisher permissions
+ *   approve-publisher <openId>              (admin, console session) grant publish permission
+ *   revoke-publisher <openId>               (admin, console session) revoke publish permission
+ *   review <id> approve|reject [--note t]   (admin, console session) review; approve auto-publishes
  *
  * JWT is stored with mode 0600 in ~/.easycode-market/auth.json and never
  * accepted from argv. EASYCODE_MARKET_JWT can inject a token for scripting.
@@ -178,6 +178,10 @@ async function run(argv, options = {}) {
     const response = await fetchImpl(`${marketOrigin}${pathname}`, { ...init, signal: AbortSignal.timeout(120_000) });
     let parsed = {};
     try { parsed = await response.json(); } catch { /* non-JSON */ }
+    if (response.status === 403 && typeof parsed?.error === 'string' && parsed.error.includes('admin console session required')) {
+      err('管理员接口需要控制台会话（机器人可用范围 = 管理员名单）。请在 https://skills.deepvlab.ai/admin 登录使用控制台；CLI 管理命令待 console-login 支持后开放。');
+      return null;
+    }
     return { status: response.status, ok: response.ok, body: parsed };
   }
 
