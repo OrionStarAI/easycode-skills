@@ -389,12 +389,12 @@ async function run(argv, options = {}) {
           (options.err ?? err)(JSON.stringify({ ok: false, error: `device flow start failed (HTTP ${started.status})` }));
           return 1;
         }
-        const requestId = started.body.request_id;
+        const requestId = started.body.request_id ?? started.body.requestId;
         const approveUrl = `${marketOrigin}/admin/cli-authorize?request_id=${encodeURIComponent(requestId)}`;
         out(JSON.stringify({ ok: true, step: 'open-in-browser', url: approveUrl }));
         (options.err ?? err)('Open the URL above in a browser signed into the console (Feishu), then click 批准接入.');
         const intervalMs = Math.max(1000, Number(started.body.interval ?? 3) * 1000);
-        const deadline = Date.now() + Math.max(60_000, Number(started.body.expires_in ?? 600) * 1000);
+        const deadline = Date.now() + Math.max(60_000, Number(started.body.expires_in ?? started.body.expiresIn ?? 600) * 1000);
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, intervalMs));
           const poll = await fetchJson(`${marketOrigin}/api/cli/device/poll`, {
