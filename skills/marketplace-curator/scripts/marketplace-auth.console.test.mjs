@@ -15,28 +15,60 @@ function cliOptions(calls, fetchImpl) {
 
 let errors;
 
-test('console-login stores a 0600 token from env password, never argv', async () => {
+test('console-login without password starts the device flow (no env secret needed)', async () => {
   errors = [];
   const calls = [];
-  const writes = [];
+  const fetchImpl = async (url) => {
+    calls.push(url);
+    if (url.endsWith('/api/cli/device/start')) {
+      return response(200, { ok: true, request_id: 'dev-1', expires_in: 600, interval: 3 });
+    }
+    // First poll: pending. Second poll: approved.
+    if (url.endsWith('/api/cli/device/poll')) {
+      const count = calls.filter((u) => u.endsWith('/api/cli/device/poll')).length;
+      return response(200, count === 1
+        ? { ok: true, status: 'pending', interval: 3 }
+        : { ok: true, status: 'approved', token: 'ecm_device-token', username: 'admin' });
+    }
+    return response(404, {});
+  };
   const options = {
-    env: { EASYCODE_MARKET_ADMIN_PASSWORD: 'pw-secret' },
-    fetchImpl: async (url, options) => {
-      calls.push({ url, options });
+    env: {},
+    fetchImpl,
+    out: () => {},
+    err: (s) => errors.push(s),
+    consoleStorePath: '/tmp/easycode-market-test/console-token.json',
+  };
+  // Speed up the poll loop by stubbing setTimeout through a short interval.
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms) => realSetTimeout(fn, Math.min(ms, 5));
+  try {
+    const code = await run(['console-login'], options);
+    assert.equal(code, 0);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+  assert.ok(calls.some((u) => u.endsWith('/api/cli/device/start')));
+  assert.ok(errors.join('').includes('Open the URL above'));
+});
+
+test('console-login --password fallback still works without env', async () => {
+  errors = [];
+  const calls = [];
+  const options = {
+    env: {},
+    fetchImpl: async (url, init) => {
+      calls.push({ url, body: init?.body });
       return response(200, { ok: true, username: 'admin', token: 'tok.tenant' });
     },
     out: () => {},
     err: (s) => errors.push(s),
-    // Capture saveConsoleToken through fs is awkward in unit tests; run() uses
-    // writeFile on CONSOLE_TOKEN_STORE. Monkey-patch via options not available,
-    // so exercise the guard paths instead and rely on integration elsewhere.
   };
-  // Missing password -> refused with usage guidance, no HTTP call.
-  const codeNoPassword = await run(['console-login'], { ...options, env: {} });
-  assert.equal(codeNoPassword, 2);
-  assert.ok(errors.join('').includes('EASYCODE_MARKET_ADMIN_PASSWORD'));
-  assert.equal(calls.length, 0);
-  assert.equal(writes.length, 0);
+  const passwordOptions = { ...options, consoleStorePath: '/tmp/easycode-market-test/console-token.json' };
+  const code = await run(['console-login', '--password', '--username', 'admin'], passwordOptions);
+  assert.equal(code, 0);
+  const login = calls.find((c) => c.url.endsWith('/api/admin/auth/login'));
+  assert.ok(login, 'password login endpoint called');
 });
 
 test('skills command hits public list endpoint with bearer header', async () => {

@@ -74,10 +74,11 @@ async function loadConsoleToken(env) {
   }
 }
 
-async function saveConsoleToken(token, username) {
-  await mkdir(path.dirname(CONSOLE_TOKEN_STORE), { recursive: true });
+async function saveConsoleToken(token, username, options = {}) {
+  const storePath = options.consoleStorePath ?? CONSOLE_TOKEN_STORE;
+  await mkdir(path.dirname(storePath), { recursive: true });
   const payload = { token, username: username ?? null, obtainedAt: new Date().toISOString() };
-  await writeFile(CONSOLE_TOKEN_STORE, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  await writeFile(storePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
 }
 
 async function fetchJson(url, options = {}, fetchImpl = fetch) {
@@ -361,27 +362,62 @@ async function run(argv, options = {}) {
         return response.ok ? 0 : 1;
       }
       case 'console-login': {
-        // Password never travels via argv: read it from env (agent injects it
-        // from its secret store) or prompt-free stdin pipe.
-        const username = flagValue('--username') ?? env.EASYCODE_MARKET_ADMIN_USER ?? 'admin';
+        // Device authorization flow (gh-cli style): start a device request,
+        // the human approves it once in a browser holding the Feishu console
+        // session; the server then hands out the 7-day revocable access
+        // token which we persist locally (0600). --password falls back to
+        // the password login when browser interaction is impossible.
         const password = (env.EASYCODE_MARKET_ADMIN_PASSWORD ?? '').trim();
-        if (!password) {
-          (options.err ?? err)('Set EASYCODE_MARKET_ADMIN_PASSWORD in the environment (inject from your secret store; never pass passwords as argv).');
-          return 2;
+        if (password || positional === '--password' || flags.includes('--password')) {
+          const username = flagValue('--username') ?? env.EASYCODE_MARKET_ADMIN_USER ?? 'admin';
+          const login = await fetchJson(`${marketOrigin}/api/admin/auth/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          }, fetchImpl);
+          const token = login.body?.token;
+          if (!login.ok || typeof token !== 'string' || !token) {
+            (options.err ?? err)(JSON.stringify({ ok: false, error: `console login failed (HTTP ${login.status})` }));
+            return 1;
+          }
+          await saveConsoleToken(token, login.body?.username ?? username, options);
+          out(JSON.stringify({ ok: true, mode: 'password', username: login.body?.username ?? username, store: options.consoleStorePath ?? CONSOLE_TOKEN_STORE }));
+          return 0;
         }
-        const login = await fetchJson(`${marketOrigin}/api/admin/auth/login`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ username, password }),
-        }, fetchImpl);
-        const token = login.body?.token;
-        if (!login.ok || typeof token !== 'string' || !token) {
-          (options.err ?? err)(JSON.stringify({ ok: false, error: `console login failed (HTTP ${login.status})` }));
+        const started = await fetchJson(`${marketOrigin}/api/cli/device/start`, { method: 'POST' }, fetchImpl);
+        if (!started.ok || !started.body?.request_id) {
+          (options.err ?? err)(JSON.stringify({ ok: false, error: `device flow start failed (HTTP ${started.status})` }));
           return 1;
         }
-        await saveConsoleToken(token, login.body?.username ?? username);
-        out(JSON.stringify({ ok: true, username: login.body?.username ?? username, store: CONSOLE_TOKEN_STORE }));
-        return 0;
+        const requestId = started.body.request_id;
+        const approveUrl = `${marketOrigin}/admin/cli-authorize?request_id=${encodeURIComponent(requestId)}`;
+        out(JSON.stringify({ ok: true, step: 'open-in-browser', url: approveUrl }));
+        (options.err ?? err)('Open the URL above in a browser signed into the console (Feishu), then click 批准接入.');
+        const intervalMs = Math.max(1000, Number(started.body.interval ?? 3) * 1000);
+        const deadline = Date.now() + Math.max(60_000, Number(started.body.expires_in ?? 600) * 1000);
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, intervalMs));
+          const poll = await fetchJson(`${marketOrigin}/api/cli/device/poll`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ request_id: requestId }),
+          }, fetchImpl);
+          const status = poll.body?.status;
+          if (status === 'approved' && typeof poll.body?.token === 'string') {
+            await saveConsoleToken(poll.body.token, poll.body.username ?? 'admin', options);
+            out(JSON.stringify({ ok: true, mode: 'device', username: poll.body.username ?? 'admin', store: options.consoleStorePath ?? CONSOLE_TOKEN_STORE }));
+            return 0;
+          }
+          if (status === 'denied') {
+            (options.err ?? err)(JSON.stringify({ ok: false, error: 'authorization denied in browser' }));
+            return 1;
+          }
+          if (poll.status === 404 || poll.status === 410) {
+            (options.err ?? err)(JSON.stringify({ ok: false, error: 'device request expired or unknown; run console-login again' }));
+            return 1;
+          }
+        }
+        (options.err ?? err)(JSON.stringify({ ok: false, error: 'device login timed out' }));
+        return 1;
       }
       case 'console-logout': {
         await rm(CONSOLE_TOKEN_STORE, { force: true });
