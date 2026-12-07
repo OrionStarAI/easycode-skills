@@ -23,6 +23,20 @@ jobs:
         with:
           ruby-version: "3.3"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Test marketplace automation client
+        run: node --test skills/marketplace-curator/scripts/marketplace-api.test.mjs
+
+      - name: Test expert package catalog builder
+        run: node --test scripts/build_expert_catalog.test.mjs
+
+      - name: Check generated expert package catalog
+        run: node scripts/build_expert_catalog.mjs --check
+
       - name: Run parser regression test
         run: ruby scripts/validate_skills.rb --self-test
 
@@ -31,3 +45,9 @@ jobs:
 
       - name: Validate skill tree
         run: ruby scripts/validate_skills.rb
+
+      - name: Run catalog regression test
+        run: ruby scripts/validate_catalog.rb --self-test
+
+      - name: Validate expert and MCP catalogs
+        run: ruby scripts/validate_catalog.rb
