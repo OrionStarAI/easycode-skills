@@ -4,6 +4,17 @@
  *
  * Commands:
  *   login                                   browser Feishu OAuth -> local JWT store
+ *   console-login                           admin console login (password via env, token -> local store)
+ *   console-logout                          drop the stored admin console token
+ *   skills [--q <kw>] [--all]               (admin) list/search marketplace skills (incl. off-shelf when --all)
+ *   skill-get <id>                          (admin) fetch one skill's admin detail
+ *   skill-update <id> [fields]              (admin) patch metadata / shelf state
+ *       fields: --name-zh t --name-en t --desc-zh t --desc-en t --category c
+ *               --tags a,b --version v --author a --featured true|false
+ *               --active true|false (上架/下架) --sort-order n
+ *   skill-upload <zip> [--category c]       (admin) upload a skill package ZIP
+ *   skill-delete <id> [--hard]              (admin) soft delete (restore-able) or destroy
+ *   skill-restore <id>                      (admin) restore a soft-deleted skill
  *   whoami                                  identity + publish permission status
  *   request-publish                         apply for publisher permission
  *   submissions [--status <s>]              list submissions (own, or all for admins)
@@ -30,6 +41,7 @@ const AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize'
 const REDIRECT_PORT = 7863;
 const REDIRECT_URI = `http://localhost:${REDIRECT_PORT}/callback`;
 const TOKEN_STORE = path.join(homedir(), '.easycode-market', 'auth.json');
+const CONSOLE_TOKEN_STORE = path.join(homedir(), '.easycode-market', 'console-token.json');
 const CLIENT_CONFIG_TTL_MS = 60_000;
 
 function out(value) { console.log(value); }
@@ -49,6 +61,23 @@ async function loadToken(env) {
 async function saveToken(payload) {
   await mkdir(path.dirname(TOKEN_STORE), { recursive: true });
   await writeFile(TOKEN_STORE, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+}
+
+async function loadConsoleToken(env) {
+  const injected = (env.EASYCODE_MARKET_CONSOLE_TOKEN ?? '').trim();
+  if (injected) return injected;
+  try {
+    const stored = JSON.parse(await readFile(CONSOLE_TOKEN_STORE, 'utf8'));
+    return typeof stored.token === 'string' && stored.token ? stored.token : null;
+  } catch {
+    return null;
+  }
+}
+
+async function saveConsoleToken(token, username) {
+  await mkdir(path.dirname(CONSOLE_TOKEN_STORE), { recursive: true });
+  const payload = { token, username: username ?? null, obtainedAt: new Date().toISOString() };
+  await writeFile(CONSOLE_TOKEN_STORE, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
 }
 
 async function fetchJson(url, options = {}, fetchImpl = fetch) {
@@ -145,6 +174,74 @@ async function authorizeInBrowser(appId) {
   const code = await codePromise;
   if (!code) throw new Error('empty authorization code');
   return code;
+}
+
+/**
+ * Admin console API call with the stored console token (Authorization: Bearer).
+ * The server accepts the same signed session string via header or cookie, so
+ * this grants the full console surface without sharing browser cookies.
+ */
+async function adminApi(method, pathname, body, options = {}) {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const marketOrigin = options.marketOrigin ?? MARKET_ORIGIN;
+  const fail = options.err ?? err;
+  const token = await loadConsoleToken(env);
+  if (!token) {
+    fail('Not console-logged-in. Run: node marketplace-auth.mjs console-login');
+    return null;
+  }
+  const headers = {
+    authorization: `Bearer ${token}`,
+    ...(body instanceof FormData ? {} : body !== undefined ? { 'content-type': 'application/json' } : {}),
+  };
+  const init = { method, headers };
+  if (body instanceof FormData) init.body = body;
+  else if (body !== undefined) init.body = JSON.stringify(body);
+  let response;
+  try {
+    response = await fetchImpl(`${marketOrigin}${pathname}`, { ...init, redirect: 'error', signal: AbortSignal.timeout(120_000) });
+  } catch (error) {
+    fail(JSON.stringify({ ok: false, error: `network error: ${String(error?.message ?? error)}` }));
+    return null;
+  }
+  let parsed = {};
+  try { parsed = await response.json(); } catch { /* non-JSON */ }
+  if (response.status === 401) {
+    fail('Console token invalid or expired (HTTP 401). Run: node marketplace-auth.mjs console-login');
+    return null;
+  }
+  return { status: response.status, ok: response.ok, body: parsed };
+}
+
+/** Parse --key value pairs from flags; returns { [key]: value }. */
+function flagPairs(flags) {
+  const pairs = {};
+  for (let i = 0; i < flags.length; i += 1) {
+    const flag = flags[i];
+    if (!flag.startsWith('--')) continue;
+    const value = flags[i + 1];
+    if (value !== undefined && !value.startsWith('--')) {
+      pairs[flag.slice(2)] = value;
+      i += 1;
+    }
+  }
+  return pairs;
+}
+
+/** Build the multipart form /api/admin/upload expects from CLI fields. */
+function skillUpdateForm(fields) {
+  const form = new FormData();
+  const map = {
+    'name-zh': 'display_name_zh', 'name-en': 'display_name_en',
+    'desc-zh': 'description_zh', 'desc-en': 'description_en',
+    category: 'category', tags: 'tags', version: 'version', author: 'author',
+    featured: 'is_featured', active: 'is_active', 'sort-order': 'sort_order',
+  };
+  for (const [cliKey, formKey] of Object.entries(map)) {
+    if (fields[cliKey] !== undefined) form.append(formKey, String(fields[cliKey]));
+  }
+  return form;
 }
 
 async function run(argv, options = {}) {
@@ -263,9 +360,104 @@ async function run(argv, options = {}) {
         out(JSON.stringify(response.ok ? { ok: true, ...response.body } : { ok: false, httpStatus: response.status }));
         return response.ok ? 0 : 1;
       }
+      case 'console-login': {
+        // Password never travels via argv: read it from env (agent injects it
+        // from its secret store) or prompt-free stdin pipe.
+        const username = flagValue('--username') ?? env.EASYCODE_MARKET_ADMIN_USER ?? 'admin';
+        const password = (env.EASYCODE_MARKET_ADMIN_PASSWORD ?? '').trim();
+        if (!password) {
+          (options.err ?? err)('Set EASYCODE_MARKET_ADMIN_PASSWORD in the environment (inject from your secret store; never pass passwords as argv).');
+          return 2;
+        }
+        const login = await fetchJson(`${marketOrigin}/api/admin/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        }, fetchImpl);
+        const token = login.body?.token;
+        if (!login.ok || typeof token !== 'string' || !token) {
+          (options.err ?? err)(JSON.stringify({ ok: false, error: `console login failed (HTTP ${login.status})` }));
+          return 1;
+        }
+        await saveConsoleToken(token, login.body?.username ?? username);
+        out(JSON.stringify({ ok: true, username: login.body?.username ?? username, store: CONSOLE_TOKEN_STORE }));
+        return 0;
+      }
+      case 'console-logout': {
+        await rm(CONSOLE_TOKEN_STORE, { force: true });
+        out(JSON.stringify({ ok: true }));
+        return 0;
+      }
+      case 'skills': {
+        const q = flagValue('--q');
+        const endpoint = q ? `/api/skills?q=${encodeURIComponent(q)}&sort=name` : '/api/skills?sort=name';
+        const response = await adminApi('GET', endpoint, undefined, options);
+        if (!response) return 2;
+        if (!response.ok) { out(JSON.stringify({ ok: false, httpStatus: response.status })); return 1; }
+        let skills = Array.isArray(response.body?.skills) ? response.body.skills : [];
+        if (!flagPairs(flags).all) skills = skills.filter((s) => s.active && !s.deleted);
+        const brief = skills.map((s) => ({
+          id: s.id, name: s.name, displayName: s.displayName, version: s.version,
+          category: s.category, active: s.active, deleted: s.deleted,
+          featured: s.featured, installs: s.installCount,
+        }));
+        out(JSON.stringify({ ok: true, total: brief.length, skills: brief }));
+        return 0;
+      }
+      case 'skill-get': {
+        if (!positional) { err('Usage: skill-get <id>'); return 2; }
+        const response = await adminApi('GET', `/api/admin/skills`, undefined, options);
+        if (!response) return 2;
+        if (!response.ok) { out(JSON.stringify({ ok: false, httpStatus: response.status })); return 1; }
+        const skill = (response.body?.skills ?? []).find((s) => String(s.id) === String(positional));
+        if (!skill) { out(JSON.stringify({ ok: false, error: `no skill with id ${positional}` })); return 1; }
+        out(JSON.stringify({ ok: true, skill }));
+        return 0;
+      }
+      case 'skill-update': {
+        if (!positional) { err('Usage: skill-update <id> [--name-zh t] [--name-en t] [--desc-zh t] [--desc-en t] [--category c] [--tags a,b] [--version v] [--author a] [--featured true|false] [--active true|false] [--sort-order n]'); return 2; }
+        const fields = flagPairs(flags);
+        if (Object.keys(fields).length === 0) { err('skill-update needs at least one --field value'); return 2; }
+        const form = skillUpdateForm(fields);
+        const response = await adminApi('PATCH', `/api/admin/skills/${encodeURIComponent(positional)}`, form, options);
+        if (!response) return 2;
+        out(JSON.stringify(response.ok ? { ok: true, id: positional } : { ok: false, httpStatus: response.status, body: response.body }));
+        return response.ok ? 0 : 1;
+      }
+      case 'skill-upload': {
+        if (!positional) { err('Usage: skill-upload <zip> [--category c] [--tags a,b] [--author a]'); return 2; }
+        const zipBuffer = await readFile(positional);
+        const form = new FormData();
+        form.append('file', new Blob([zipBuffer]), path.basename(positional));
+        const fields = flagPairs(flags);
+        for (const key of ['category', 'tags', 'author']) {
+          if (fields[key] !== undefined) form.append(key, fields[key]);
+        }
+        const response = await adminApi('POST', '/api/admin/upload', form, options);
+        if (!response) return 2;
+        out(JSON.stringify(response.ok ? { ok: true, ...(response.body ?? {}) } : { ok: false, httpStatus: response.status, body: response.body }));
+        return response.ok ? 0 : 1;
+      }
+      case 'skill-delete': {
+        if (!positional) { err('Usage: skill-delete <id> [--hard]'); return 2; }
+        const hard = flags.includes('--hard');
+        const response = await adminApi('DELETE', hard ? `/api/admin/skills/${encodeURIComponent(positional)}/destroy` : `/api/admin/skills/${encodeURIComponent(positional)}`, undefined, options);
+        if (!response) return 2;
+        out(JSON.stringify(response.ok ? { ok: true, id: positional, hard } : { ok: false, httpStatus: response.status }));
+        return response.ok ? 0 : 1;
+      }
+      case 'skill-restore': {
+        if (!positional) { err('Usage: skill-restore <id>'); return 2; }
+        const response = await adminApi('POST', `/api/admin/skills/${encodeURIComponent(positional)}/restore`, {}, options);
+        if (!response) return 2;
+        out(JSON.stringify(response.ok ? { ok: true, id: positional } : { ok: false, httpStatus: response.status }));
+        return response.ok ? 0 : 1;
+      }
       default:
         err('Usage: login | logout | whoami | request-publish | submit <zip> [--notes t] | submissions [--status s]'
-          + ' | publishers [--status s] | approve-publisher <openId> | revoke-publisher <openId> | review <id> approve|reject [--note t]');
+          + ' | publishers [--status s] | approve-publisher <openId> | revoke-publisher <openId> | review <id> approve|reject [--note t]'
+          + ' | console-login | console-logout | skills [--q kw] [--all] | skill-get <id> | skill-update <id> [fields]'
+          + ' | skill-upload <zip> | skill-delete <id> [--hard] | skill-restore <id>');
         return 2;
     }
   } catch (error) {
@@ -274,7 +466,7 @@ async function run(argv, options = {}) {
   }
 }
 
-export { run, TOKEN_STORE, MARKET_ORIGIN, AUTH_ORIGIN, resolveAppId, exchangeCodeForToken, jwtFromFeishuToken, loadToken };
+export { run, TOKEN_STORE, CONSOLE_TOKEN_STORE, MARKET_ORIGIN, AUTH_ORIGIN, resolveAppId, exchangeCodeForToken, jwtFromFeishuToken, loadToken, loadConsoleToken, saveConsoleToken, flagPairs, skillUpdateForm };
 
 const mainModule = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;
 if (mainModule === import.meta.url) {
