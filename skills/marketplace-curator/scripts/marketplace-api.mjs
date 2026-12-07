@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -143,6 +144,13 @@ export async function run(args, options = {}) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Symlink-safe entry check (installed skills may be symlinked into ~/.agents/skills).
+let mainIsSelf = false;
+try {
+  mainIsSelf = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+} catch {
+  mainIsSelf = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+}
+if (mainIsSelf) {
   process.exitCode = await run(process.argv.slice(2));
 }

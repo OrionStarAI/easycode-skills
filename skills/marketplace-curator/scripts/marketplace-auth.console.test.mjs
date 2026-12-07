@@ -117,6 +117,7 @@ test('missing console token fails fast with guidance', async () => {
   const calls = [];
   const code = await run(['skills'], {
     env: {},
+    consoleStorePath: '/tmp/easycode-market-test/absent-console-token.json',
     fetchImpl: async () => { calls.push(1); return response(200, {}); },
     out: () => {},
     err: (s) => errors.push(s),

@@ -31,6 +31,7 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path, { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,11 +64,12 @@ async function saveToken(payload) {
   await writeFile(TOKEN_STORE, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
 }
 
-async function loadConsoleToken(env) {
+async function loadConsoleToken(env, options = {}) {
   const injected = (env.EASYCODE_MARKET_CONSOLE_TOKEN ?? '').trim();
   if (injected) return injected;
+  const storePath = options.consoleStorePath ?? CONSOLE_TOKEN_STORE;
   try {
-    const stored = JSON.parse(await readFile(CONSOLE_TOKEN_STORE, 'utf8'));
+    const stored = JSON.parse(await readFile(storePath, 'utf8'));
     return typeof stored.token === 'string' && stored.token ? stored.token : null;
   } catch {
     return null;
@@ -187,7 +189,7 @@ async function adminApi(method, pathname, body, options = {}) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const marketOrigin = options.marketOrigin ?? MARKET_ORIGIN;
   const fail = options.err ?? err;
-  const token = await loadConsoleToken(env);
+  const token = await loadConsoleToken(env, options);
   if (!token) {
     fail('Not console-logged-in. Run: node marketplace-auth.mjs console-login');
     return null;
@@ -420,7 +422,7 @@ async function run(argv, options = {}) {
         return 1;
       }
       case 'console-logout': {
-        await rm(CONSOLE_TOKEN_STORE, { force: true });
+        await rm(options.consoleStorePath ?? CONSOLE_TOKEN_STORE, { force: true });
         out(JSON.stringify({ ok: true }));
         return 0;
       }
@@ -504,7 +506,14 @@ async function run(argv, options = {}) {
 
 export { run, TOKEN_STORE, CONSOLE_TOKEN_STORE, MARKET_ORIGIN, AUTH_ORIGIN, resolveAppId, exchangeCodeForToken, jwtFromFeishuToken, loadToken, loadConsoleToken, saveConsoleToken, flagPairs, skillUpdateForm };
 
-const mainModule = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;
+// Resolve symlinks on argv[1]: installed skills are often symlinked
+// (~/.agents/skills/<name> -> repo), and import.meta.url is the real path.
+let mainModule = null;
+try {
+  mainModule = process.argv[1] ? pathToFileURL(realpathSync(path.resolve(process.argv[1]))).href : null;
+} catch {
+  mainModule = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;
+}
 if (mainModule === import.meta.url) {
   process.exitCode = await run(process.argv.slice(2));
 }
