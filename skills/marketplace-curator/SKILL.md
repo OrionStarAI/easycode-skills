@@ -1,7 +1,8 @@
 ---
 name: marketplace-curator
 category: 开发工具
-description: Maintain Easy Code skills, MCP listings, expert and team templates, and verify marketplace synchronization.
+version: 1.1.0
+description: Maintain Easy Code skills, MCP listings, expert and team templates, and verify marketplace synchronization. Admin-only; distributed through the marketplace itself (install from https://skills.deepvlab.ai or the admin console), not through the public GitHub source.
 ---
 
 # Easy Code 市场维护
@@ -81,3 +82,12 @@ The console password is read only from `EASYCODE_MARKET_ADMIN_PASSWORD` (inject 
 Check the returned outcome and request ID. A busy response means another run holds the lock; do not treat it as success. A partial failure or `sync_failed` response means some updates may already be live; check server logs and re-check live contents. A timeout or broken connection leaves the outcome unknown, so inspect status and logs before another attempt. The helper does not retry automatically. Verify changed skills through the public skill API and compare the relevant public catalogs before reporting success. Scheduler settings and timestamps alone do not prove that the intended revision was published.
 
 If the backend documentation is absent, the recorded login fails, or the source is invalid, explain the actual blocker. Do not request a password in chat or treat a failed or incomplete sync as successful.
+
+### Distribution model (admin-only)
+
+This skill is NOT in the public GitHub source. It is maintained locally (repo `easycode-skills`, branch `feat/marketplace-auth-cli`) and distributed through the marketplace itself:
+
+1. Bump `version` in the SKILL.md frontmatter (and `marketplace.json` + its packageKey in the repo, repo-side only).
+2. `node scripts/package.mjs` — builds `/tmp/marketplace-curator-release/marketplace-curator_<version>.zip` (SKILL.md + scripts/, tests excluded) and prints the SHA-256.
+3. `node <skill-dir>/scripts/marketplace-auth.mjs skill-upload <zip> --category 开发工具` — uploads to the marketplace (skill id 129).
+4. Install from https://skills.deepvlab.ai or download via the dashboard 技能列表 download button (admin endpoint).
